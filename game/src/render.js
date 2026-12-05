@@ -3,7 +3,7 @@
 // panel. The renderer only reads the world; it never changes it.
 import { BASKET, BOARD, DANGER_Y, FIELD, FLOOR_Y, PALETTE, TILE, TRAY_MAX, FONT } from './config.js';
 import { WILD } from './words.js';
-import { letterScore, pileTopY } from './world.js';
+import { comboMultiplier, letterScore, pileTopY } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
@@ -24,14 +24,17 @@ function columnWidth() {
   return BOARD.width / BOARD.columns;
 }
 
-function tileFace(ctx, x, y, w, h, letter, wild, small) {
-  ctx.fillStyle = wild ? PALETTE.wildTile : PALETTE.tile;
+function tileFace(ctx, x, y, w, h, letter, wild, small, mark) {
+  // mark: 'dealer' (a real word's letter: gold outline) or 'target'
+  // (the target word's letter: gold tile, its letter shown).
+  const target = mark === 'target';
+  ctx.fillStyle = wild || target ? PALETTE.wildTile : PALETTE.tile;
   rr(ctx, x, y, w, h, 7);
   ctx.fill();
-  ctx.strokeStyle = wild ? '#c98f1b' : PALETTE.tileEdge;
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = target || wild ? '#c98f1b' : mark === 'dealer' ? PALETTE.accent : PALETTE.tileEdge;
+  ctx.lineWidth = mark === 'dealer' ? 3 : 2;
   ctx.stroke();
-  ctx.fillStyle = wild ? PALETTE.wildText : PALETTE.tileText;
+  ctx.fillStyle = wild || target ? PALETTE.wildText : PALETTE.tileText;
   ctx.font = `bold ${small ? 20 : 24}px ${FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -104,7 +107,8 @@ function drawFalling(ctx, world) {
   const w = columnWidth() - 10;
   for (const tile of world.falling) {
     const x = BOARD.x + tile.column * columnWidth() + 5;
-    tileFace(ctx, x, tile.y, w, TILE, tile.letter, tile.wild, false);
+    const mark = tile.targetLetter ? 'target' : tile.dealer ? 'dealer' : null;
+    tileFace(ctx, x, tile.y, w, TILE, tile.letter, tile.wild, false, mark);
   }
 }
 
@@ -131,6 +135,8 @@ function drawTray(ctx, world, screen) {
   const startX = FIELD.width / 2 - total / 2;
   const y = 630;
   const shakeX = world.shake > 0 ? Math.sin(world.time * 60) * 5 * (world.shake / 0.35) : 0;
+  const preview = world.preview;
+  const inPreview = preview !== null ? new Set(preview.indices) : null;
   ctx.save();
   ctx.translate(shakeX, 0);
   for (let i = 0; i < TRAY_MAX; i += 1) {
@@ -141,18 +147,38 @@ function drawTray(ctx, world, screen) {
     ctx.strokeStyle = world.badFlash > 0 ? PALETTE.bad : PALETTE.trayEdge;
     ctx.lineWidth = 2;
     ctx.stroke();
+    // The letters of the word the tray spells right now get a gold ring,
+    // so the player sees what SPACE will bank before pressing it.
+    if (inPreview !== null && inPreview.has(i)) {
+      ctx.strokeStyle = PALETTE.accent;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
     const letter = world.tray[i];
     if (letter !== undefined) tileFace(ctx, x + 4, y + 4, slot - 8, slot - 8, letter, letter === WILD, true);
+    // A slot holding one of the target word's letters gets a gold bar
+    // underneath, so the player can see — and protect — the letters the
+    // target still needs.
+    if (world.targetIndices !== null && world.targetIndices.includes(i)) {
+      ctx.fillStyle = PALETTE.accent;
+      ctx.fillRect(x + 10, y + slot - 3, slot - 20, 3);
+    }
   }
   ctx.restore();
-  ctx.fillStyle = PALETTE.muted;
-  ctx.font = `14px ${FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
-  const hint = world.tray.length >= 3
-    ? 'SPACE — bank a word from the tray!   ·   BACKSPACE / click a letter — drop it'
-    : 'Catch letters with the basket, then press SPACE to bank a word from the tray';
-  ctx.fillText(hint, FIELD.width / 2, y + slot + 20);
+  if (preview !== null) {
+    ctx.fillStyle = PALETTE.good;
+    ctx.font = `bold 16px ${FONT}`;
+    ctx.fillText(`✓ ${preview.word.toUpperCase()}  +${preview.points} — press SPACE to bank it!`, FIELD.width / 2, y + slot + 20);
+  } else {
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `14px ${FONT}`;
+    const hint = world.tray.length >= 3
+      ? 'No word yet — keep catching, or BACKSPACE / click a letter to drop it'
+      : 'Catch letters with the basket, then press SPACE to bank a word from the tray';
+    ctx.fillText(hint, FIELD.width / 2, y + slot + 20);
+  }
 }
 
 function drawHud(ctx, world, best) {
@@ -168,7 +194,11 @@ function drawHud(ctx, world, best) {
   ctx.fillStyle = PALETTE.text;
   ctx.fillText(`WORDS ${world.wordsBanked}`, 600, 38);
   ctx.fillStyle = world.combo >= 2 ? PALETTE.good : PALETTE.muted;
-  ctx.fillText(`COMBO ×${Math.max(1, world.combo)}`, 740, 38);
+  ctx.fillText(`COMBO ×${comboMultiplier(world)}`, 740, 38);
+  if (world.target !== null) {
+    ctx.fillStyle = PALETTE.accent;
+    ctx.fillText(`★ TARGET ${world.target.join('')}`, 900, 38);
+  }
   ctx.fillStyle = PALETTE.muted;
   ctx.textAlign = 'right';
   ctx.fillText(`BEST ${best}`, 1256, 38);
@@ -205,6 +235,15 @@ function drawBanners(ctx, world) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(`LEVEL ${world.level} — the rain falls faster!`, FIELD.width / 2, 352);
+    ctx.globalAlpha = 1;
+  }
+  if (world.targetFlash > 0) {
+    ctx.globalAlpha = Math.min(1, world.targetFlash);
+    ctx.fillStyle = PALETTE.accent;
+    ctx.font = `bold 26px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`★ TARGET WORD!  ${world.targetFlashWord}  +${world.targetFlashPoints} bonus ★`, FIELD.width / 2, 404);
     ctx.globalAlpha = 1;
   }
   if (world.badFlash > 0) {
@@ -248,8 +287,9 @@ function drawTitle(ctx, world, best) {
   ctx.fillText('Letters rain down. Catch them. Spell words. Blast the piles.', FIELD.width / 2, 202);
   const lines = [
     ['THE TWIST', 'The rain deals you real words, letter by letter — catch each word’s letters in order.'],
-    ['', 'Every word you bank blasts a tile off every pile.'],
-    ['HOW TO PLAY', 'Move the basket with ← → / A D or the mouse. Caught letters fill the tray.'],
+    ['', 'Every word you bank blasts tiles off every pile — longer words blast more.'],
+    ['TARGET WORD', 'Each level names a target word — the rain feeds you its letters. Bank it for +25 and a 4-tile blast.'],
+    ['HOW TO PLAY', 'Move the basket with ← → / A D, the mouse, or a finger drag. Caught letters fill the tray.'],
     ['', 'Press SPACE when the tray’s letters spell a real word (3–7 letters) reading left to right —'],
     ['', 'only that word leaves the tray, and the rest stays for the next one.'],
     ['', 'Letters that miss the basket pile up. A pile touching the red DANGER LINE ends the run.'],
@@ -300,6 +340,7 @@ function drawOver(ctx, world, best) {
     ['SCORE', String(world.score)],
     ['BEST SCORE', String(Math.max(best, world.score))],
     ['WORDS BANKED', String(world.wordsBanked)],
+    ['TARGET WORDS', String(world.targetBanked)],
     ['BEST WORD', world.bestWord === '' ? '—' : `${world.bestWord} (+${world.bestWordPoints})`],
     ['BEST COMBO', `×${Math.max(1, world.bestCombo)}`],
     ['LEVEL REACHED', String(world.level)],

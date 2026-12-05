@@ -44,7 +44,7 @@ function announce(text) {
 function startGame() {
   resetWorld(world);
   screen = SCREEN_PLAY;
-  announce('Wordfall started. Catch falling letters and spell words.');
+  announce(`Wordfall started. Target word is ${world.target.join('')}. Catch falling letters and spell words.`);
   soundClick();
 }
 
@@ -59,7 +59,8 @@ function playEvents(events) {
   if (events & EVENT_CAUGHT) soundCatch(world.tray.length);
   if (events & EVENT_WORD) {
     soundWord();
-    announce(`Word! ${world.bankFlashWord} for ${world.bankFlashPoints} points. Score ${world.score}.`);
+    const target = world.targetFlash > 0 ? ' Target word bonus!' : '';
+    announce(`Word! ${world.bankFlashWord} for ${world.bankFlashPoints} points.${target} Score ${world.score}.`);
   }
   if (events & EVENT_BAD_WORD) {
     soundBad();
@@ -165,6 +166,31 @@ canvas.addEventListener('click', (event) => {
     playEvents(discardTrayLetter(world, at));
     soundClick();
   }
+});
+
+// Touch: drag a finger to move the basket, tap the title or game-over
+// screen to start. (A tap on a tray letter still discards it, through
+// the click the browser sends after the touch.)
+canvas.addEventListener('touchstart', (event) => {
+  event.preventDefault();
+  const touch = event.touches[0];
+  if (!touch) return;
+  mouseX = logicalX(touch.clientX);
+  mouseInside = true;
+  if (screen === SCREEN_TITLE || screen === SCREEN_OVER) startGame();
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (event) => {
+  event.preventDefault();
+  const touch = event.touches[0];
+  if (!touch) return;
+  mouseX = logicalX(touch.clientX);
+  mouseInside = true;
+}, { passive: false });
+
+canvas.addEventListener('touchend', () => {
+  mouseInside = false;
+  mouseX = null;
 });
 
 // ---- loop ----

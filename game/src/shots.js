@@ -3,7 +3,7 @@
 // simple autopilot, so the frame is what a short game really looks like and
 // the same seed always gives the same frame.
 import { BOARD, STEP } from './config.js';
-import { findWordInTray } from './words.js';
+import { findWordAvoiding, findWordInTray } from './words.js';
 import { EVENT_OVER, discardTrayLetter, resetWorld, stepWorld, submitTray } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
@@ -13,25 +13,60 @@ const WORD_LIMIT_SECONDS = 90;
 const END_LIMIT_SECONDS = 600;
 const SAMPLE = STEP;
 
-/** The x of the lowest falling tile, or the board centre when none falls. */
+/** The x of the lowest falling tile, or the board centre when none falls.
+ * A marked tile (a real word's letter, or the target word's) is chased
+ * first: that is the play the game teaches, catch the gold letters. */
 function lowestTileX(world) {
   let lowest = null;
+  let lowestMarked = null;
   for (const tile of world.falling) {
     if (lowest === null || tile.y > lowest.y) lowest = tile;
+    if ((tile.dealer || tile.targetLetter) && (lowestMarked === null || tile.y > lowestMarked.y)) {
+      lowestMarked = tile;
+    }
   }
-  if (lowest === null) return BOARD.x + BOARD.width / 2;
-  return BOARD.x + (lowest.column + 0.5) * (BOARD.width / BOARD.columns);
+  const pick = lowestMarked ?? lowest;
+  if (pick === null) return BOARD.x + BOARD.width / 2;
+  return BOARD.x + (pick.column + 0.5) * (BOARD.width / BOARD.columns);
 }
 
 /**
  * One autopilot tick: chase the lowest falling tile, bank the tray the
- * moment it spells a word, and drop the last letter when the tray is full
- * of nonsense. Returns the move (-1, 0, 1) for this tick.
+ * moment it spells a word, and drop a letter when the tray is full of
+ * nonsense. It banks the target word the moment it is complete, and while
+ * the target is nearly complete it banks the best word that leaves the
+ * target's letters alone — the way a player guarding the bonus would play.
+ * Returns the move (-1, 0, 1) for this tick.
  */
 function autopilot(world) {
-  const found = world.tray.length >= 3 ? findWordInTray(world.tray) : null;
-  if (found !== null) submitTray(world);
-  else if (world.tray.length >= 7) discardTrayLetter(world, -1);
+  const targetComplete = world.target !== null && world.targetIndices !== null && world.targetIndices.length === world.target.length;
+  if (targetComplete) {
+    submitTray(world);
+  } else {
+    const guard = world.targetIndices !== null && world.targetIndices.length >= 3;
+    let found = world.tray.length >= 3 ? findWordInTray(world.tray) : null;
+    if (
+      found !== null && guard && world.target !== null &&
+      found.word !== world.target.join('').toLowerCase() &&
+      found.indices.some((i) => world.targetIndices.includes(i))
+    ) {
+      found = findWordAvoiding(world.tray, world.targetIndices);
+    }
+    if (found !== null) submitTray(world, found);
+    else if (world.tray.length >= 7) {
+      // Drop the OLDEST letter that is not part of the target: dropping
+      // the newest one (the letter just caught) would leave the tray
+      // frozen on the same stale letters forever.
+      let drop = -1;
+      for (let i = 0; i < world.tray.length; i += 1) {
+        if (world.targetIndices === null || !world.targetIndices.includes(i)) {
+          drop = i;
+          break;
+        }
+      }
+      discardTrayLetter(world, drop);
+    }
+  }
   const target = lowestTileX(world);
   const centre = world.basketX + 84;
   if (target > centre + 10) return 1;

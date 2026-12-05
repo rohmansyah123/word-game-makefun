@@ -20,17 +20,21 @@ export const BASKET = { width: 168, height: 26, speed: 760, y: FLOOR_Y - 8 };
 export const FALL = {
   baseSpeed: 95, // pixels a second at level 1
   speedPerLevel: 22,
-  baseInterval: 1.05, // seconds between spawns at level 1
+  baseInterval: 0.92, // seconds between spawns at level 1
   intervalScale: 0.9, // spawn gap shrinks this much per level
   minInterval: 0.34,
   wildChance: 0.05, // a spawned tile is a wild star this often
+  targetChance: 0.18, // a spawn feeds the next letter of the target word this often
 };
 
 /** Words banked before the level rises; speeds stop growing at max level. */
 export const LEVEL = { wordsPerLevel: 3, max: 10, winAt: 6 };
 
-/** A banked word clears this many tiles off the top of every pile. */
-export const SHOCKWAVE_CLEARS = 1;
+/** The level's target word: banking it pays a bonus and clears more tiles. */
+export const TARGET = { bonus: 25, clears: 4, minLen: 5, maxLen: 6 };
+
+/** A banked word clears this many tiles off the top of every pile; a word of 5+ letters clears one more. */
+export const SHOCKWAVE_CLEARS = 2;
 
 /** Where the best score is kept between visits (this browser only). */
 export const BEST_KEY = 'wordfall.best';

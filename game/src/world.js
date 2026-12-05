@@ -8,8 +8,8 @@
 // leave the tray. A banked word scores and blasts one tile off the top of
 // every pile; a letter that misses the basket lands on its column's pile
 // instead, and a pile that climbs to the red danger line ends the run.
-import { BASKET, BOARD, DANGER_Y, FALL, FLOOR_Y, LEVEL, SHOCKWAVE_CLEARS, TILE, TRAY_MAX } from './config.js';
-import { LETTER_BAG, LETTER_VALUES, WILD, WILD_VALUE, findWordInTray, randomWord } from './words.js';
+import { BASKET, BOARD, DANGER_Y, FALL, FLOOR_Y, LEVEL, SHOCKWAVE_CLEARS, TARGET, TILE, TRAY_MAX } from './config.js';
+import { LETTER_BAG, LETTER_VALUES, WILD, WILD_VALUE, findWordInTray, randomTargetWord, randomWord, targetLettersInTray, wordPoints } from './words.js';
 import { intBelow, weightedPick } from './random.js';
 
 export const EVENT_NONE = 0;
@@ -23,7 +23,7 @@ export const EVENT_DROPPED = 1 << 6;
 
 /** A fresh world. `rng` is the seeded source from random.js. */
 export function createWorld(rng) {
-  return {
+  const world = {
     rng,
     time: 0,
     level: 1,
@@ -33,6 +33,14 @@ export function createWorld(rng) {
     wordsBanked: 0,
     bestWord: '',
     bestWordPoints: 0,
+    target: null, // this level's bonus word, as capital letters
+    targetAt: 0, // letters of the target dealt so far (it cycles, so this can pass the word's length)
+    targetBanked: 0,
+    targetIndices: null, // tray slots holding the target word's letters, in order
+    targetFlash: 0, // seconds left showing the "TARGET WORD!" banner
+    targetFlashWord: '',
+    targetFlashPoints: 0,
+    preview: null, // the word the tray spells right now { word, indices, points }
     basketX: BOARD.x + BOARD.width / 2 - BASKET.width / 2,
     basketTarget: null, // mouse sets this; keyboard drives velocity instead
     falling: [], // { column, letter, y, speed, wild }
@@ -52,6 +60,37 @@ export function createWorld(rng) {
     levelFlash: 0,
     pops: [], // floating "+12" score notes { x, y, text, ttl }
   };
+  pickTarget(world);
+  return world;
+}
+
+/** Name a new target word, never the one just banked (`avoid`, lower case). */
+export function pickTarget(world, avoid = '') {
+  world.target = randomTargetWord(world.rng, avoid);
+  world.targetAt = 0;
+}
+
+/** The score multiplier for the current combo streak: ×1, then ×2 at 3 in a row, and so on. */
+export function comboMultiplier(world) {
+  return 1 + Math.floor(world.combo / 3);
+}
+
+/** Refresh the live word preview after the tray changes. When the tray
+ * holds all of the target word's letters, the preview IS the target word
+ * (with its bonus included), so what the preview shows is what SPACE banks. */
+export function refreshPreview(world) {
+  world.preview = world.tray.length >= 3 ? findWordInTray(world.tray) : null;
+  world.targetIndices = world.target !== null
+    ? targetLettersInTray(world.tray, world.target.join(''))
+    : null;
+  if (world.target !== null && world.targetIndices !== null && world.targetIndices.length === world.target.length) {
+    const targetWord = world.target.join('').toLowerCase();
+    world.preview = {
+      word: targetWord,
+      indices: [...world.targetIndices],
+      points: wordPoints(world.targetIndices.map((i) => world.tray[i]), targetWord) + TARGET.bonus,
+    };
+  }
 }
 
 export function resetWorld(world) {
@@ -80,19 +119,33 @@ function spawnInterval(world) {
 
 function spawnTile(world) {
   const column = intBelow(world.rng, BOARD.columns);
-  // Most spawns deal the next letter of one real word, in order, so the
-  // player is usually chasing a word, not a jumble; the rest are filler
-  // letters, with the occasional wild star.
-  if (world.dealer === null || world.dealerAt >= world.dealer.length) {
-    world.dealer = randomWord(world.rng);
-    world.dealerAt = 0;
-  }
+  // One roll decides what falls, so the wild chance is the real 5%:
+  // part of the rain feeds the target word's next letter, most of it
+  // deals the next letter of one real word in order, and the rest are
+  // filler letters, with the occasional wild star. A tile that carries a
+  // real word's letter is marked (dealer, or targetLetter for the target
+  // word), so the player can see which letters to chase.
+  const roll = world.rng();
   let letter;
   let wild = false;
-  if (world.rng() < 0.55) {
+  let dealer = false;
+  let targetLetter = false;
+  // The target word's letters are dealt in order, cycling back to the
+  // start when the word runs out, so a letter the player misses (or spends
+  // in another word) comes around again and the target stays finishable.
+  if (world.target !== null && roll < FALL.targetChance) {
+    letter = world.target[world.targetAt % world.target.length];
+    world.targetAt += 1;
+    targetLetter = true;
+  } else if (roll < FALL.targetChance + 0.62) {
+    if (world.dealer === null || world.dealerAt >= world.dealer.length) {
+      world.dealer = randomWord(world.rng);
+      world.dealerAt = 0;
+    }
     letter = world.dealer[world.dealerAt];
     world.dealerAt += 1;
-  } else if (world.rng() < FALL.wildChance) {
+    dealer = true;
+  } else if (roll < FALL.targetChance + 0.62 + FALL.wildChance) {
     letter = WILD;
     wild = true;
   } else {
@@ -102,7 +155,12 @@ function spawnTile(world) {
     column,
     letter,
     wild,
-    y: BOARD.y - TILE,
+    dealer,
+    targetLetter,
+    // Spawn just inside the board's top edge, never above it: a tile
+    // that slides in from y = BOARD.y - TILE would cross the HUD row and
+    // sit on top of the score and target text for its first second.
+    y: BOARD.y,
     speed: fallSpeed(world) * (0.9 + world.rng() * 0.25),
   });
 }
@@ -127,10 +185,26 @@ function pileTile(world, column, letter) {
   return pileTopY(world, column) <= DANGER_Y;
 }
 
-/** Bank the tray's word. Returns the event bits for this action. */
-export function submitTray(world) {
+/**
+ * Bank the tray's word. `forced` banks a word the caller already chose
+ * ({ word, indices, points }); without it, the tray's best word is banked.
+ * A complete target word always wins over any other word: it is the
+ * level's goal, and it pays the bonus. Returns the event bits.
+ */
+export function submitTray(world, forced = null) {
   if (world.over || world.tray.length === 0) return EVENT_NONE;
-  const found = findWordInTray(world.tray);
+  refreshPreview(world);
+  let found = forced ?? findWordInTray(world.tray);
+  // The target word banks as soon as the tray holds all its letters, in
+  // any order: it is a set of letters to collect, not a sequence.
+  if (world.target !== null && world.targetIndices !== null && world.targetIndices.length === world.target.length) {
+    const targetWord = world.target.join('').toLowerCase();
+    found = {
+      word: targetWord,
+      indices: [...world.targetIndices],
+      points: wordPoints(world.targetIndices.map((i) => world.tray[i]), targetWord),
+    };
+  }
   if (found === null) {
     world.combo = 0;
     world.badFlash = 0.6;
@@ -140,7 +214,26 @@ export function submitTray(world) {
   // Only the word's letters leave the tray; stray letters stay for later.
   const runLetters = found.indices.map((i) => world.tray[i]);
   const word = found.word;
-  const points = found.points * (1 + Math.floor(world.combo / 3));
+  let points = found.points * comboMultiplier(world);
+  // The target word pays a bonus and clears three tiles off every pile;
+  // a long word (5+) clears two, any other word one.
+  const isTarget = world.target !== null && word === world.target.join('').toLowerCase();
+  let clears = SHOCKWAVE_CLEARS + (word.length >= 5 ? 1 : 0);
+  if (isTarget) {
+    points += TARGET.bonus;
+    clears = TARGET.clears;
+    world.targetBanked += 1;
+    world.targetFlash = 1.6;
+    world.targetFlashWord = word.toUpperCase();
+    world.targetFlashPoints = TARGET.bonus;
+    world.pops.push({
+      x: BOARD.x + BOARD.width / 2,
+      y: FLOOR_Y - 130,
+      text: `TARGET +${TARGET.bonus}`,
+      ttl: 1.4,
+    });
+    pickTarget(world, word);
+  }
   world.score += points;
   world.wordsBanked += 1;
   world.combo += 1;
@@ -161,9 +254,10 @@ export function submitTray(world) {
   // Take the word's letters out of the tray, highest slot first so the
   // lower slots keep their places.
   for (let k = found.indices.length - 1; k >= 0; k -= 1) world.tray.splice(found.indices[k], 1);
-  // The shockwave: one tile blasted off the top of every pile.
+  refreshPreview(world);
+  // The shockwave: tiles blasted off the top of every pile.
   for (let c = 0; c < BOARD.columns; c += 1) {
-    for (let n = 0; n < SHOCKWAVE_CLEARS && world.piles[c] > 0; n += 1) {
+    for (let n = 0; n < clears && world.piles[c] > 0; n += 1) {
       world.piles[c] -= 1;
       world.pileLetters[c].pop();
     }
@@ -187,6 +281,7 @@ export function discardTrayLetter(world, index) {
   if (world.over || world.tray.length === 0) return EVENT_NONE;
   const at = index < 0 || index >= world.tray.length ? world.tray.length - 1 : index;
   const letter = world.tray.splice(at, 1)[0];
+  refreshPreview(world);
   const column = intBelow(world.rng, BOARD.columns);
   const danger = pileTile(world, column, letter);
   if (danger) {
@@ -232,6 +327,7 @@ export function stepWorld(world, dt, move, mouseX) {
       world.falling.splice(i, 1);
       if (world.tray.length < TRAY_MAX) {
         world.tray.push(tile.letter);
+        refreshPreview(world);
         events |= EVENT_CAUGHT;
       } else if (pileTile(world, tile.column, tile.letter)) {
         world.over = true;
@@ -249,7 +345,7 @@ export function stepWorld(world, dt, move, mouseX) {
     }
   }
 
-  for (const key of ['bankFlash', 'badFlash', 'shake', 'levelFlash']) {
+  for (const key of ['bankFlash', 'badFlash', 'shake', 'levelFlash', 'targetFlash']) {
     if (world[key] > 0) world[key] = Math.max(0, world[key] - dt);
   }
   for (let i = world.pops.length - 1; i >= 0; i -= 1) {
